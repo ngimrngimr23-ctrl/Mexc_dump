@@ -28,7 +28,13 @@ main() {
       systemctl daemon-reload
     fi
     echo "код обновлён: ${old:0:7} → ${new:0:7}"
-    changed=1
+    # Перезапуск сбрасывает историю цен (окно и час набираются заново), поэтому
+    # перезапускаем только когда менялось то, что бот реально выполняет.
+    if echo "$files" | grep -Ev '^tests_smoke\.py$' | grep -Eq '^[^/]+\.py$|^requirements\.txt$|^deploy/mexcdump-bot\.service$'; then
+      changed=1
+    else
+      echo "код бота не менялся — без перезапуска"
+    fi
   fi
   want=$(tr -d ' \r\n' < "$APP/deploy/vps_enabled" 2>/dev/null)
   if [ "$want" = "on" ]; then

@@ -21,21 +21,25 @@ KEY = os.environ.get("COINGECKO_KEY", "").strip()
 
 PER_PAGE = 250
 MAX_PAGES = 16      # до 4000 монет
-PAUSE = 2.0         # пауза между страницами, чтобы не словить 429
+PAUSE = 6.0         # пауза между страницами: при 2 с бесплатный тариф отдавал 429 на 7-й странице
+RETRY_WAIT = 60     # на 429 ждём столько (или сколько скажет Retry-After) и повторяем страницу
+RETRIES = 3
 TIMEOUT = 25
 
 
 async def fetch_meme_symbols(log):
-    """Возвращает (множество тикеров, текст ошибки).
+    """Возвращает ({ТИКЕР: [названия]}, текст ошибки).
 
-    При ошибке на первой же странице множество пустое — вызывающий код
-    обязан оставить прежний список, а не затирать его.
+    Названия нужны, чтобы отличать мем от нормальной монеты с тем же тикером
+    (LUNA, BABY, BOB...). При ошибке на первой же странице словарь пустой —
+    вызывающий код обязан оставить прежний список, а не затирать его.
+    Идёт долго (паузы против лимита), поэтому вызывать фоном.
     """
     headers = {"accept": "application/json"}
     if KEY:
         headers["x-cg-demo-api-key"] = KEY
 
-    symbols = set()
+    symbols = {}
     err = ""
     try:
         async with aiohttp.ClientSession() as session:
@@ -48,26 +52,43 @@ async def fetch_meme_symbols(log):
                     "page": str(page),
                     "sparkline": "false",
                 }
-                async with session.get(API, params=params, headers=headers,
-                                       timeout=TIMEOUT) as resp:
-                    if resp.status == 429:
-                        err = "лимит запросов (429) на странице %d" % page
-                        log("CoinGecko: %s — беру, что успел (%d тикеров)"
-                            % (err, len(symbols)), "WARN")
+                data, status = None, None
+                for attempt in range(RETRIES + 1):
+                    async with session.get(API, params=params, headers=headers,
+                                           timeout=TIMEOUT) as resp:
+                        status = resp.status
+                        if status == 200:
+                            data = await resp.json()
+                            break
+                        wait = RETRY_WAIT
+                        try:
+                            wait = max(wait, int(resp.headers.get("Retry-After", "0")))
+                        except ValueError:
+                            pass
+                    if status != 429 or attempt == RETRIES:
                         break
-                    if resp.status != 200:
-                        err = "HTTP %s на странице %d" % (resp.status, page)
-                        log("CoinGecko: %s" % err, "ERR")
-                        break
-                    data = await resp.json()
+                    log("CoinGecko: лимит (429) на странице %d — жду %d с и повторяю" % (page, wait), "WARN")
+                    await asyncio.sleep(wait)
+
+                if status == 429:
+                    err = "лимит запросов (429) на странице %d" % page
+                    log("CoinGecko: %s — беру, что успел (%d тикеров)" % (err, len(symbols)), "WARN")
+                    break
+                if status != 200:
+                    err = "HTTP %s на странице %d" % (status, page)
+                    log("CoinGecko: %s" % err, "ERR")
+                    break
 
                 if not isinstance(data, list) or not data:
                     break
 
                 for coin in data:
                     sym = str(coin.get("symbol") or "").strip().upper()
+                    name = str(coin.get("name") or "").strip()
                     if sym:
-                        symbols.add(sym)
+                        names = symbols.setdefault(sym, [])
+                        if name and name not in names:
+                            names.append(name)
 
                 if len(data) < PER_PAGE:
                     break

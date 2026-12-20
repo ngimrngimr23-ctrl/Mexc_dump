@@ -39,7 +39,7 @@ if not BOT_TOKEN:
 # Версия кода. Видна в /start, /s и в логе при старте — чтобы сразу отвечать
 # на вопрос «какой код реально крутится на этом сервисе».
 # Поднимать вручную при заметных правках.
-CODE_VERSION = "2026-12-20 token-env"
+CODE_VERSION = "2026-12-20 log-audit"
 
 # Render сам подставляет эти переменные в окружение сервиса.
 
@@ -102,7 +102,8 @@ info_last_refresh = 0.0
 info_last_error = ""
 storage_source = "файл"    # откуда прочитано состояние — видно в /s
 storage_error = ""
-cg_symbols = set()         # тикеры мемкоинов из CoinGecko
+cg_symbols = {}            # ТИКЕР -> [названия мемов в CoinGecko]
+cg_task = None             # фоновая загрузка CoinGecko (идёт минуты из-за лимитов)
 cg_last_refresh = 0.0
 cg_last_error = ""
 updates_received = 0      # сколько апдейтов дошло от Telegram
@@ -174,9 +175,14 @@ async def load_state():
     for key in ("skip_memes", "use_coingecko"):
         if key in data:
             settings[key] = bool(data[key])
-    if data.get("cg_symbols"):
+    if data.get("cg_names") or data.get("cg_symbols"):
         global cg_symbols, cg_last_refresh
-        cg_symbols = set(data["cg_symbols"])
+        if isinstance(data.get("cg_names"), dict):
+            cg_symbols = {str(k).upper(): list(v or []) for k, v in data["cg_names"].items()}
+        else:
+            # Старый формат — только тикеры. Сверка по названию заработает
+            # после ближайшего обновления списка.
+            cg_symbols = {str(k).upper(): [] for k in data["cg_symbols"]}
         cg_last_refresh = float(data.get("cg_last_refresh") or 0)
         log("CoinGecko: из кэша поднято %d тикеров (обновлялось %s)"
             % (len(cg_symbols), _ago(cg_last_refresh)))
@@ -230,7 +236,7 @@ def _state_payload():
         "use_coingecko": settings["use_coingecko"],
         "day3_min_drop": settings["day3_min_drop"],
         "day3_drop": settings["day3_drop"],
-        "cg_symbols": sorted(cg_symbols),
+        "cg_names": cg_symbols,
         "cg_last_refresh": cg_last_refresh,
         "halal_check": settings["halal_check"],
         "halal_only": settings["halal_only"],
@@ -813,9 +819,11 @@ async def toggle_cg(message: types.Message, command: CommandObject):
     elif arg in ("off", "выкл", "0"):
         settings["use_coingecko"] = False
     elif arg in ("refresh", "обнови"):
-        await message.answer("⏳ Обновляю список CoinGecko…")
-        await refresh_coingecko(force=True)
-        await refresh_exchange_info(force=True)
+        await message.answer("⏳ Обновляю список CoinGecko… (из-за лимитов это до пары минут)")
+        job = kick_coingecko(force=True)
+        if job is None:
+            return await message.answer("CoinGecko выключен — включи: /cg on")
+        await job
         return await message.answer(
             f"✅ Тикеров из CoinGecko: <b>{len(cg_symbols)}</b>\n"
             f"Всего мемов: <b>{len(meme_pairs)}</b>\n"
@@ -1009,7 +1017,7 @@ async def set_bulk(message: types.Message, command: CommandObject):
     if applied and settings["use_coingecko"] != was_cg:
         if settings["use_coingecko"] and not cg_symbols:
             # Список пуст — тянем в фоне, чтобы не держать ответ команды.
-            asyncio.create_task(refresh_coingecko(force=True))
+            kick_coingecko(force=True)
         else:
             await refresh_exchange_info(force=True)
 
@@ -1092,6 +1100,28 @@ async def get_long_term_changes(symbol, current_price):
         pass
     return 0.0, 0.0, 0.0
 
+def kick_coingecko(force=False):
+    """Запускает обновление CoinGecko фоном, если пора. Сканирование не ждёт:
+    из-за лимитов бесплатного API загрузка идёт минуты."""
+    global cg_task
+    if cg_task is not None and not cg_task.done():
+        return cg_task
+    if not settings["use_coingecko"]:
+        return None
+    if not force and (time.time() - cg_last_refresh) < settings["cg_refresh_hours"] * 3600:
+        return None
+    cg_task = asyncio.create_task(_coingecko_job())
+    return cg_task
+
+
+async def _coingecko_job():
+    try:
+        if await refresh_coingecko(force=True):
+            await refresh_exchange_info(force=True)
+    except Exception as e:
+        log("фоновое обновление CoinGecko упало: %r" % e, "ERR")
+
+
 async def refresh_coingecko(force=False):
     """Раз в сутки тянет категорию meme-token. Возвращает True, если список
     изменился и монеты надо переклассифицировать."""
@@ -1112,9 +1142,10 @@ async def refresh_coingecko(force=False):
             % len(cg_symbols), "WARN")
         return False
 
-    added = len(symbols - cg_symbols)
-    removed = len(cg_symbols - symbols)
-    changed = bool(added or removed)
+    added = len(set(symbols) - set(cg_symbols))
+    removed = len(set(cg_symbols) - set(symbols))
+    # Новые названия тоже повод переклассифицировать: старый кэш был без них.
+    changed = bool(added or removed) or any(symbols[k] != cg_symbols.get(k) for k in symbols)
     cg_symbols = symbols
     cg_last_refresh = time.time()
     if changed:
@@ -1237,6 +1268,7 @@ async def process_candidates(candidates, stats, now):
     """Догружает 7/30-дневную историю параллельно, фильтрует и рассылает сигналы."""
     if not candidates:
         return
+    stats["кандидаты"] += len(candidates)
 
     sem = asyncio.Semaphore(KLINE_CONCURRENCY)
 
@@ -1260,16 +1292,24 @@ async def process_candidates(candidates, stats, now):
             ch_3, ch_7, ch_30 = res
 
         if settings["day3_min_drop"] != 0 and ch_3 > settings["day3_min_drop"]:
+
+            stats["отсев_3д"] += 1
+
             continue  # Упала недостаточно за 3 дня
         if settings["day3_drop"] > 0 and ch_3 < -settings["day3_drop"]:
+            stats["отсев_3д"] += 1
             continue  # Упала слишком сильно за 3 дня (отсев)
         if settings["week_min_drop"] != 0 and ch_7 > settings["week_min_drop"]:
+            stats["отсев_7д"] += 1
             continue  # Упала недостаточно за неделю
         if settings["month_min_drop"] != 0 and ch_30 > settings["month_min_drop"]:
+            stats["отсев_30д"] += 1
             continue  # Упала недостаточно за месяц
         if settings["week_drop"] > 0 and ch_7 < -settings["week_drop"]:
+            stats["отсев_7д"] += 1
             continue  # Упала слишком сильно за неделю (отсев)
         if settings["month_drop"] > 0 and ch_30 < -settings["month_drop"]:
+            stats["отсев_30д"] += 1
             continue  # Упала слишком сильно за месяц
 
         base_coin = pair[:-4]
@@ -1363,10 +1403,8 @@ async def parser_task():
     while True:
         try:
             if settings["chat_id"]:
-                if await refresh_coingecko():
-                    await refresh_exchange_info(force=True)
-                else:
-                    await refresh_exchange_info()
+                kick_coingecko()
+                await refresh_exchange_info()
                 data = await fetch_prices()
                 if not data:
                     log("пустой ответ /ticker/24hr — пропускаю цикл", "ERR")
@@ -1487,12 +1525,14 @@ async def parser_task():
                 await process_candidates(candidates, stats, now)
 
                 log("usdt=%d мемы=%d чс=%d неторг=%d объём_мал=%d битые=%d "
-                    "анализ=%d (из них с меткой ST %d) сигналы=%d харам=%d не_халяль=%d "
-                    "| апдейтов от TG %d"
+                    "анализ=%d (из них с меткой ST %d) | кандидаты=%d отсев 3д/7д/30д=%d/%d/%d "
+                    "харам=%d не_халяль=%d сигналы=%d | апдейтов от TG %d"
                     % (stats["usdt"], stats["мемы"], stats["ручной_чс"],
                        stats["неторгуемые"], stats["объём_мал"], stats["битые"],
-                       stats["анализ"], stats["st_в_анализе"], stats["сигналы"],
-                       stats["харам"], stats["не_халяль"], updates_received), "SCAN")
+                       stats["анализ"], stats["st_в_анализе"], stats["кандидаты"],
+                       stats["отсев_3д"], stats["отсев_7д"], stats["отсев_30д"],
+                       stats["харам"], stats["не_халяль"], stats["сигналы"],
+                       updates_received), "SCAN")
 
         except Exception as e:
             log("ошибка парсера: %r" % e, "ERR")
@@ -1510,7 +1550,7 @@ async def main():
     await load_state()
     apply_env_overrides()
     await halal_checker.start()
-    await refresh_coingecko()
+    kick_coingecko()
     if settings["chat_id"]:
         log("chat_id восстановлен (%s) — сканирование начнётся сразу"
             % settings["chat_id"])
@@ -1558,10 +1598,12 @@ async def main():
         await dp.start_polling(bot)
     except Exception as e:
         log("POLLING УПАЛ: %r — команды больше не приходят, выхожу, "
-            "чтобы Render перезапустил сервис" % e, "ERR")
+            "чтобы служба перезапустилась" % e, "ERR")
         traceback.print_exc()
         raise
-    log("POLLING ЗАВЕРШИЛСЯ сам — команды больше не приходят", "ERR")
+    # Обычный выход: aiogram сам ловит SIGTERM при остановке/перезапуске службы.
+    # Настоящее падение polling уходит в except выше.
+    log("polling остановлен (служба останавливается или перезапускается)")
 
 if __name__ == "__main__":
     asyncio.run(main())

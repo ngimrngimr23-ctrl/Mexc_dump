@@ -107,6 +107,35 @@ WHITELIST = {
 }
 
 
+_NAME_STOP = {"token", "coin", "the", "of", "on", "by"}
+
+
+def _name_tokens(name):
+    return {t for t in re.findall(r"[a-z0-9]+", (name or "").lower()) if t not in _NAME_STOP}
+
+
+def names_match(full_name, cg_names):
+    """Совпадает ли полное имя монеты на MEXC с одним из имён мема в CoinGecko.
+
+    Нужна, потому что тикеры пересекаются: LUNA (Terra), BABY (Babylon), BOB
+    (Build on Bitcoin) — нормальные монеты, а в мем-категории CoinGecko есть
+    мемы с теми же тикерами.
+    """
+    compact = re.sub(r"[^a-z0-9]", "", (full_name or "").lower())
+    mine = _name_tokens(full_name)
+    for other in cg_names:
+        other_compact = re.sub(r"[^a-z0-9]", "", other.lower())
+        if compact and other_compact and (
+                compact == other_compact
+                or (min(len(compact), len(other_compact)) >= 4
+                    and (compact in other_compact or other_compact in compact))):
+            return True
+        theirs = _name_tokens(other)
+        if mine and theirs and len(mine & theirs) / min(len(mine), len(theirs)) >= 0.5:
+            return True
+    return False
+
+
 def classify(base, full_name=None, plates=None, allowlist=None, cg_symbols=None):
     """Определяет, мемкоин ли это.
 
@@ -134,6 +163,10 @@ def classify(base, full_name=None, plates=None, allowlist=None, cg_symbols=None)
             # Тикер совпал с мемом из CoinGecko, но MEXC считает монету
             # тематическим проектом — верим бирже, она знает свой листинг.
             return False, "cg-конфликт-с-плашкой"
+        cg_names = cg_symbols.get(base) if isinstance(cg_symbols, dict) else None
+        if cg_names and full_name and not names_match(full_name, cg_names):
+            # Тикер тот же, а проект другой: на MEXC «Terra», в CoinGecko мем «LUNA ...».
+            return False, "cg-другое-название"
         return True, "coingecko"
 
     for pattern in TICKER_PATTERNS:

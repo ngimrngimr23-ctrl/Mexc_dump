@@ -41,6 +41,7 @@ def fake_session(responses):
     class Resp:
         def __init__(self, status, payload):
             self.status, self._payload = status, payload
+            self.headers = {}
         async def __aenter__(self): return self
         async def __aexit__(self, *a): return False
         async def json(self): return self._payload
@@ -209,28 +210,39 @@ async def test_upstash():
 @check
 async def test_coingecko():
     reset()
-    pages = {"n": 0, "status": 200}
+    pages = {"n": 0, "status": 200, "fail_first": 0}
     def handler(call):
         pages["n"] += 1
+        if pages["fail_first"]:
+            pages["fail_first"] -= 1
+            pages["n"] -= 1          # повтор той же страницы, нумерация не сдвигается
+            return 429, {}
         if pages["status"] != 200:
             return pages["status"], {}
         if pages["n"] == 1:
-            return 200, [{"symbol": "s%d" % i} for i in range(250)]
+            return 200, [{"symbol": "s%d" % i, "name": "Meme %d" % i} for i in range(250)]
         if pages["n"] == 2:
-            return 200, [{"symbol": "doge"}]
+            return 200, [{"symbol": "doge", "name": "Dogecoin"}, {"symbol": "doge", "name": "Doge Killer"}]
         return 200, []
     coingecko.aiohttp = fake_session(handler)
     coingecko.PAUSE = 0
+    coingecko.RETRY_WAIT = 0
 
     syms, err = await coingecko.fetch_meme_symbols(main.log)
-    assert len(syms) == 251 and "DOGE" in syms and not err, (len(syms), err)
+    assert len(syms) == 251 and not err, (len(syms), err)
+    assert syms["DOGE"] == ["Dogecoin", "Doge Killer"], "названия одного тикера копятся"
+
+    # 429 на странице — ждём и повторяем, а не обрываем список
+    pages["n"] = 0; pages["fail_first"] = 2
+    syms, err = await coingecko.fetch_meme_symbols(main.log)
+    assert len(syms) == 251 and not err, "после повтора 429 список должен быть полным: %d %r" % (len(syms), err)
 
     # 429 и обрыв не должны обнулять прежний список
-    main.cg_symbols = {"DOGE", "PEPE"}
+    main.cg_symbols = {"DOGE": ["Dogecoin"], "PEPE": ["Pepe"]}
     main.cg_last_refresh = 0.0
     pages["status"] = 429
     assert await main.refresh_coingecko(force=True) is False
-    assert main.cg_symbols == {"DOGE", "PEPE"}, "429 обнулил список"
+    assert set(main.cg_symbols) == {"DOGE", "PEPE"}, "429 обнулил список"
     pages["status"] = 200; pages["n"] = 0
     assert await main.refresh_coingecko(force=True) is True
     assert len(main.cg_symbols) == 251
@@ -238,6 +250,47 @@ async def test_coingecko():
     # раз в сутки, не чаще
     pages["n"] = 0
     assert await main.refresh_coingecko() is False and pages["n"] == 0
+
+    # фоновая загрузка: сканирование не ждёт, второй запуск не дублирует первый
+    main.cg_last_refresh = 0.0
+    pages["n"] = 0
+    job = main.kick_coingecko()
+    assert job is not None and main.kick_coingecko() is job
+    await job
+    assert pages["n"] >= 2 and main.cg_last_refresh > 0
+    assert main.kick_coingecko() is None, "после свежего обновления запускать не надо"
+
+    # старый формат кэша (только тикеры) читается
+    main.save_state()
+    with open(STATE) as f:
+        data = json.load(f)
+    assert "cg_names" in data and "cg_symbols" not in data
+    data.pop("cg_names"); data["cg_symbols"] = ["OLDC"]
+    with open(STATE, "w") as f:
+        json.dump(data, f)
+    await main.load_state()
+    assert main.cg_symbols == {"OLDC": []}
+
+
+@check
+async def test_coingecko_name_check():
+    from memecoins import names_match
+    cg = {"LUNA": ["LUNA by Virtuals"], "BABY": ["Baby Doge Coin"], "PEPE": ["Pepe"],
+          "POPCAT": ["Popcat (SOL)"], "OLD": []}
+    # тикер совпал, проект другой — не мем
+    assert classify("LUNA", "Terra", [], None, cg) == (False, "cg-другое-название")
+    assert classify("BABY", "Babylon", [], None, cg) == (False, "cg-другое-название")
+    # настоящие мемы узнаются по названию
+    assert classify("PEPE", "pepe", [], None, cg)[0] is True  # PEPE ещё и в статике
+    assert classify("POPCAT", "Popcat", [], None, cg) == (True, "coingecko") or \
+        classify("POPCAT", "Popcat", [], None, cg)[1] == "static"
+    assert names_match("Peanut the Squirrel", ["Peanut the Squirrel"])
+    assert names_match("Official Trump", ["OFFICIAL TRUMP"])
+    assert names_match("SPX6900", ["SPX6900"])
+    assert not names_match("Terra", ["LUNA by Virtuals"])
+    # нет названия у MEXC или в старом кэше — как раньше, только по тикеру
+    assert classify("LUNA", "", [], None, cg) == (True, "coingecko")
+    assert classify("OLD", "Something", [], None, cg) == (True, "coingecko")
 
 
 # ------------------------------------------------- сигналы
@@ -317,6 +370,10 @@ async def test_three_day_thresholds():
 
     main.settings["day3_min_drop"] = -8.0
     assert await fires(-3.0) == 0, "-3% не должно проходить порог -8%"
+    st = Counter()
+    box["v"] = (-3.0, 0.0, 0.0); main.daily_memory.clear()
+    await main.process_candidates([cand(), cand("YUSDT")], st, time.time())
+    assert st["кандидаты"] == 2 and st["отсев_3д"] == 2, st
     assert await fires(-12.0) == 1
     main.settings["day3_min_drop"] = 0.0
     assert await fires(-3.0) == 1, "ноль должен выключать порог"
