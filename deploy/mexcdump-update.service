@@ -1,0 +1,6 @@
+[Unit]
+Description=mexcdump: pull main from GitHub, restart bot on change
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/mexcdump/deploy/update.sh

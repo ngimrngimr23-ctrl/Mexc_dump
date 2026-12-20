@@ -1,0 +1,21 @@
+[Unit]
+Description=mexcdump: Telegram-бот сканера дампов MEXC
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mexcdump
+WorkingDirectory=/opt/mexcdump
+EnvironmentFile=/opt/mexcdump/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=SERVICE_NAME=vps-mexcdump
+# Состояние (ЧС, настройки, кэши) — вне клона репозитория, переживает обновления кода.
+Environment=STATE_FILE=/var/lib/mexcdump/filters_state.json
+StateDirectory=mexcdump
+ExecStart=/opt/mexcdump/venv/bin/python main.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

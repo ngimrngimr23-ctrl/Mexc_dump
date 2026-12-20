@@ -13,6 +13,7 @@ import traceback
 from collections import deque, Counter
 from datetime import datetime, timezone
 import os
+import subprocess
 
 import html
 import coingecko
@@ -36,12 +37,25 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "8145739398:AAG3dl79hQnSsTe1KoYGt9hvaaUs
 # Версия кода. Видна в /start, /s и в логе при старте — чтобы сразу отвечать
 # на вопрос «какой код реально крутится на этом сервисе».
 # Поднимать вручную при заметных правках.
-CODE_VERSION = "2026-11-25 halal-only"
+CODE_VERSION = "2026-12-20 vps"
 
 # Render сам подставляет эти переменные в окружение сервиса.
-RENDER_SERVICE = os.environ.get("RENDER_SERVICE_NAME", "")
-RENDER_BRANCH = os.environ.get("RENDER_GIT_BRANCH", "")
-RENDER_COMMIT = os.environ.get("RENDER_GIT_COMMIT", "")[:7]
+
+
+def _git(*args):
+    """Версия из git — на VPS нет переменных Render, а код лежит клоном репозитория."""
+    try:
+        out = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__))] + list(args),
+                             capture_output=True, text=True, timeout=5)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+# SERVICE_NAME задаётся в службе systemd на VPS (deploy/mexcdump-bot.service).
+RENDER_SERVICE = os.environ.get("RENDER_SERVICE_NAME", "") or os.environ.get("SERVICE_NAME", "")
+RENDER_BRANCH = os.environ.get("RENDER_GIT_BRANCH", "") or _git("rev-parse", "--abbrev-ref", "HEAD")
+RENDER_COMMIT = os.environ.get("RENDER_GIT_COMMIT", "")[:7] or _git("rev-parse", "--short=7", "HEAD")
 
 STATE_FILE = os.environ.get("STATE_FILE", "filters_state.json")
 EXCHANGE_INFO_URL = "https://api.mexc.com/api/v3/exchangeInfo"
