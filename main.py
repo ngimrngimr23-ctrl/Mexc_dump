@@ -37,7 +37,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "8145739398:AAG3dl79hQnSsTe1KoYGt9hvaaUs
 # Версия кода. Видна в /start, /s и в логе при старте — чтобы сразу отвечать
 # на вопрос «какой код реально крутится на этом сервисе».
 # Поднимать вручную при заметных правках.
-CODE_VERSION = "2026-12-20 vps"
+CODE_VERSION = "2026-12-20 vps-settings"
 
 # Render сам подставляет эти переменные в окружение сервиса.
 
@@ -126,8 +126,8 @@ def apply_env_overrides():
             log("CHAT_ID=%r не число — игнорирую" % raw, "ERR")
     raw = os.environ.get("CHANNEL_ID", "").strip()
     if raw:
-        settings["channel_id"] = raw
-        log("channel_id взят из переменной окружения: %s" % raw)
+        settings["channel_id"] = norm_channel(raw)
+        log("channel_id взят из переменной окружения: %s" % settings["channel_id"])
 
 
 def _read_file():
@@ -188,6 +188,26 @@ async def load_state():
         if key in data:
             settings[key] = bool(data[key])
     halal_ignore.update(str(x).upper() for x in data.get("halal_ignore", []))
+    saved = data.get("settings") or {}
+    restored = 0
+    for _, field, kind in SET_SPEC:
+        if field not in saved:
+            continue
+        val = saved[field]
+        try:
+            if kind == "bool":
+                settings[field] = bool(val)
+            elif kind == "int":
+                settings[field] = int(val)
+            elif kind == "text":
+                settings[field] = str(val) if val else None
+            else:
+                settings[field] = float(val)
+            restored += 1
+        except (TypeError, ValueError):
+            log("настройка %s в состоянии битая (%r) — оставляю по умолчанию" % (field, val), "WARN")
+    if restored:
+        log("пороги и режимы восстановлены: %d шт." % restored)
     halal_checker.import_cache(data.get("halal_cache"))
     log("состояние загружено из «%s»: ЧС=%d, allowlist=%d, skip_memes=%s"
         % (storage_source, len(blacklist), len(allowlist), settings["skip_memes"]))
@@ -214,6 +234,9 @@ def _state_payload():
         "halal_only": settings["halal_only"],
         "halal_ignore": sorted(halal_ignore),
         "halal_cache": halal_checker.export_cache(),
+        # Пороги и режимы целиком: иначе каждый перезапуск (на VPS — каждый коммит)
+        # сбрасывал их к значениям по умолчанию.
+        "settings": {field: settings[field] for _, field, _ in SET_SPEC},
     }
 
 
@@ -432,6 +455,7 @@ async def set_percent(message: types.Message, command: CommandObject):
     try:
         val = float(command.args.replace(',', '.'))
         settings["percent"] = val
+        save_state()
         await message.answer(f"✅ Порог падения: <b>{val}%</b>", parse_mode="HTML")
     except: await message.answer("❌ Ошибка. Пример: /p 7.5")
 
@@ -440,6 +464,7 @@ async def set_hour_percent(message: types.Message, command: CommandObject):
     try:
         val = float(command.args.replace(',', '.'))
         settings["hour_percent"] = val
+        save_state()
         await message.answer(f"✅ Порог падения за 1 час: <b>{val}%</b>", parse_mode="HTML")
     except: await message.answer("❌ Ошибка. Пример: /ph 8")
 
@@ -448,6 +473,7 @@ async def set_day_drop(message: types.Message, command: CommandObject):
     try:
         val = float(command.args.replace(',', '.'))
         settings["day_drop"] = -abs(val) if val != 0 else 0.0
+        save_state()
         if val == 0:
             await message.answer(
                 "✅ Фильтр 24ч <b>ВЫКЛЮЧЕН</b>\n"
@@ -463,6 +489,7 @@ async def set_day3_min_drop(message: types.Message, command: CommandObject):
     try:
         val = float(command.args.replace(',', '.'))
         settings["day3_min_drop"] = -abs(val) if val != 0 else 0.0
+        save_state()
         if val == 0:
             await message.answer("✅ Мин. порог падения за 3 дня <b>ВЫКЛЮЧЕН</b>", parse_mode="HTML")
         else:
@@ -476,6 +503,7 @@ async def set_day3_drop(message: types.Message, command: CommandObject):
     try:
         val = abs(float(command.args.replace(',', '.')))
         settings["day3_drop"] = val
+        save_state()
         if val == 0:
             await message.answer("✅ Макс. фильтр 3 дня <b>ВЫКЛЮЧЕН</b>", parse_mode="HTML")
         else:
@@ -489,6 +517,7 @@ async def set_week_min_drop(message: types.Message, command: CommandObject):
     try:
         val = float(command.args.replace(',', '.'))
         settings["week_min_drop"] = -abs(val) if val != 0 else 0.0
+        save_state()
         if val == 0:
             await message.answer("✅ Мин. порог падения за 7 дней <b>ВЫКЛЮЧЕН</b>", parse_mode="HTML")
         else:
@@ -500,6 +529,7 @@ async def set_month_min_drop(message: types.Message, command: CommandObject):
     try:
         val = float(command.args.replace(',', '.'))
         settings["month_min_drop"] = -abs(val) if val != 0 else 0.0
+        save_state()
         if val == 0:
             await message.answer("✅ Мин. порог падения за 30 дней <b>ВЫКЛЮЧЕН</b>", parse_mode="HTML")
         else:
@@ -511,6 +541,7 @@ async def set_week_drop(message: types.Message, command: CommandObject):
     try:
         val = abs(float(command.args.replace(',', '.')))
         settings["week_drop"] = val
+        save_state()
         if val == 0:
             await message.answer("✅ Макс. фильтр 7 дней <b>ВЫКЛЮЧЕН</b>", parse_mode="HTML")
         else:
@@ -522,6 +553,7 @@ async def set_month_drop(message: types.Message, command: CommandObject):
     try:
         val = abs(float(command.args.replace(',', '.')))
         settings["month_drop"] = val
+        save_state()
         if val == 0:
             await message.answer("✅ Макс. фильтр 30 дней <b>ВЫКЛЮЧЕН</b>", parse_mode="HTML")
         else:
@@ -532,12 +564,14 @@ async def set_month_drop(message: types.Message, command: CommandObject):
 async def set_time(message: types.Message, command: CommandObject):
     if command.args and command.args.isdigit():
         settings["window_min"] = int(command.args)
+        save_state()
         await message.answer(f"✅ Окно: <b>{command.args} мин</b>", parse_mode="HTML")
 
 @dp.message(Command("v"))
 async def set_volume(message: types.Message, command: CommandObject):
     if command.args and command.args.isdigit():
         settings["min_volume"] = int(command.args)
+        save_state()
         await message.answer(f"✅ Объём: <b>{settings['min_volume']:,}$</b>", parse_mode="HTML")
 
 def norm_channel(raw):

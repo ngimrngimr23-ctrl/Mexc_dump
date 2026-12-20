@@ -67,23 +67,30 @@ NAME_RE = re.compile(
 # ------------------------------------------------- защита от коллизий тикеров
 # В мем-категории CoinGecko тысячи мелких токенов, и их тикеры пересекаются
 # с нормальными проектами. Поэтому слою CoinGecko запрещено помечать монету,
-# которой сама биржа выдала тематическую плашку: DeFi, Layer2, RWA и т.д.
-# Тарифные плашки (innovation, assessment, mainly, newlisting2, standalone,
-# Chinese) тематическими не считаются — они стоят у большинства монет.
-SERIOUS_PLATES = {
-    "ai", "aiagent", "layer2", "web3", "gamefi", "defi", "rwa", "depin",
-    "privity", "pow", "nft", "zk", "btcecos", "metaverse", "wlfi", "ton",
-    "perpdex", "fantoken", "defenseenergy", "cex", "storage", "metals",
-    "metalsfutures", "x402", "infofi", "prediction", "0fees", "desci",
-    "hooks", "preipo", "oil", "xstocks",
+# которой сама биржа выдала тематическую плашку (DeFi, AI, Layer 1/2...).
+# Тематической считаем любую плашку, кроме тарифных (их получает большинство
+# монет) и мем-зон. Так новые названия категорий MEXC работают без правок:
+# биржа уже переименовывала их — «mc-trade-zone-layer2» стало «LAYER 1 / LAYER 2».
+TIER_PLATES = {
+    "innovation", "assessment", "main", "mainly", "standalone", "chinese",
+    "0fees", "zerofees", "newlisting",
 }
 
 
+def _plate_key(plate):
+    """'mc-trade-zone-DeFi' -> 'defi', 'LAYER 1 / LAYER 2' -> 'layer1layer2'."""
+    p = plate or ""
+    if p.lower().startswith("mc-trade-zone-"):
+        p = p[len("mc-trade-zone-"):]
+    return re.sub(r"[^a-z0-9]", "", p.lower())
+
+
 def has_serious_plate(plates):
-    """Плашки выглядят как 'mc-trade-zone-DeFi' — берём часть после дефиса."""
     for plate in plates or ():
-        if plate.rsplit("-", 1)[-1].lower() in SERIOUS_PLATES:
-            return True
+        key = _plate_key(plate)
+        if not key or "meme" in key or key in TIER_PLATES or key.startswith("newlisting"):
+            continue
+        return True
     return False
 
 

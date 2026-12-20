@@ -833,6 +833,64 @@ async def test_halal_only_mode():
     assert main.settings["halal_only"] is True
     assert "halalonly=on" in main.config_line()
 
+@check
+async def test_settings_survive_restart():
+    reset()
+    class Msg:
+        async def answer(self, text, **k): self.t = text
+    class Cmd:
+        def __init__(self, a): self.args = a
+
+    # пороги, заданные обычными командами, сохраняются сразу
+    await main.set_percent(Msg(), Cmd("15"))
+    await main.set_hour_percent(Msg(), Cmd("20"))
+    await main.set_time(Msg(), Cmd("7"))
+    await main.set_volume(Msg(), Cmd("250000"))
+    await main.set_day3_min_drop(Msg(), Cmd("10"))
+    await main.set_month_drop(Msg(), Cmd("75"))
+    main.settings["halal_only"] = True
+    main.save_state()
+    before = {f: main.settings[f] for _, f, _ in main.SET_SPEC}
+
+    # «перезапуск»: всё к значениям по умолчанию, потом загрузка
+    main.settings.update({"percent": 5.0, "hour_percent": 10.0, "window_min": 15,
+                          "min_volume": 100000, "day3_min_drop": 0.0, "month_drop": 0.0,
+                          "halal_only": False})
+    await main.load_state()
+    after = {f: main.settings[f] for _, f, _ in main.SET_SPEC}
+    assert after == before, [(k, before[k], after[k]) for k in before if before[k] != after[k]]
+    assert isinstance(main.settings["window_min"], int) and main.settings["percent"] == 15.0
+
+    # битое значение в состоянии не роняет загрузку
+    with open(STATE) as f:
+        data = json.load(f)
+    data["settings"]["percent"] = "мусор"
+    with open(STATE, "w") as f:
+        json.dump(data, f)
+    main.settings["percent"] = 5.0
+    await main.load_state()
+    assert main.settings["percent"] == 5.0 and main.settings["window_min"] == 7
+
+    # CHANNEL_ID ссылкой из окружения приводится к @имени
+    os.environ["CHANNEL_ID"] = "https://t.me/mexc_dumpp"
+    main.apply_env_overrides()
+    assert main.settings["channel_id"] == "@mexc_dumpp", main.settings["channel_id"]
+    os.environ.pop("CHANNEL_ID")
+
+
+@check
+async def test_new_plate_names():
+    cg = {"SOL2", "WEB", "STK", "MEMEX", "TIER"}
+    # новые названия категорий MEXC защищают от ложного мема из CoinGecko
+    assert classify("SOL2", None, ["LAYER 1 / LAYER 2"], None, cg)[1] == "cg-конфликт-с-плашкой"
+    assert classify("WEB", None, ["Web3.0"], None, cg)[1] == "cg-конфликт-с-плашкой"
+    assert classify("STK", None, ["Tokenized Stocks"], None, cg)[1] == "cg-конфликт-с-плашкой"
+    # тарифные плашки и мем-зоны не защищают
+    assert classify("TIER", None, ["Innovation", "Assessment", "Main"], None, cg) == (True, "coingecko")
+    assert classify("MEMEX", None, ["Stock Meme Tokens"], None, cg)[0] is True
+    # мем-зона по новому названию распознаётся
+    assert classify("ANY", None, ["MEME"], None, set())[1] == "plate:MEME"
+
 async def main_run():
     failed = []
     for fn in checks:
