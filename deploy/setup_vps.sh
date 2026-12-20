@@ -34,7 +34,7 @@ fetch_render_env() {
 import json, os, sys, urllib.error, urllib.request
 key, want, match = os.environ["RENDER_KEY"], sys.argv[1].strip(), sys.argv[2]
 
-def get(path):
+def get(path, soft=False):
     api = os.environ.get("RENDER_API", "https://api.render.com/v1")   # переопределяется только в тестах
     req = urllib.request.Request(api + path,
                                  headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
@@ -42,16 +42,20 @@ def get(path):
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
+        if soft:
+            return None
         if e.code == 401:
             sys.exit("!! Render ответил 401: ключ не подходит. Нужен API key того аккаунта, где сервис бота.")
         sys.exit(f"!! Render API ответил HTTP {e.code}")
     except Exception as e:
         sys.exit(f"!! Render API недоступен: {e}")
 
-def paged(path):
+def paged(path, soft=False):
     out, cursor = [], None
     while True:
-        rows = get(f"{path}?limit=100" + (f"&cursor={cursor}" if cursor else ""))
+        rows = get(f"{path}?limit=100" + (f"&cursor={cursor}" if cursor else ""), soft)
+        if rows is None:
+            return None
         out += rows
         if len(rows) < 100:
             return out
@@ -67,17 +71,53 @@ if not cands:
     sys.exit(f"!! Не нашёл сервис бота (репозиторий {match}). Сервисы в этом аккаунте: {names}.\n"
              f"   Запусти заново с именем нужного: sudo bash setup_mexcdump.sh <имя>")
 
+# Переменные из Environment Groups запрос переменных сервиса НЕ возвращает — их читаем отдельно.
+raw_groups = paged("/env-groups", soft=True)
+groups = [r.get("envGroup") or r for r in (raw_groups or [])]
+group_env = {}
+
+def vars_of_group(g):
+    if g["id"] not in group_env:
+        full = get(f"/env-groups/{g['id']}", soft=True) or {}
+        group_env[g["id"]] = ({v["key"]: v["value"] for v in full["envVars"]}
+                              if "envVars" in full else None)
+    return group_env[g["id"]]
+
+def names(d):
+    return ", ".join(sorted(d)) or "нет"
+
 # Если сервисов этого бота несколько — берём тот, где ключей больше всего (с юзерботом халяль-проверки,
 # с токеном бота), при равенстве — последний изменённый.
 best = None
 for s in cands:
-    env = {r["envVar"]["key"]: r["envVar"]["value"] for r in paged(f"/services/{s['id']}/env-vars")}
+    env = {}
+    for g in groups:
+        if any(link.get("id") == s["id"] for link in g.get("serviceLinks") or []):
+            gv = vars_of_group(g)
+            if gv is None:
+                print(f"    !! нет прав читать группу {g.get('name')}", file=sys.stderr)
+                continue
+            print(f"    группа {g.get('name')}: {names(gv)}", file=sys.stderr)
+            env.update(gv)
+    own = {r["envVar"]["key"]: r["envVar"]["value"] for r in paged(f"/services/{s['id']}/env-vars")}
+    env.update(own)                      # у Render своё значение сервиса главнее группы
     score = ("TG_SESSION" in env, "BOT_TOKEN" in env, len(env), s.get("updatedAt", ""))
-    print(f"  сервис на Render: {s.get('name')} ({s.get('id')}), {s.get('suspended')}, переменных: {len(env)}",
+    print(f"  сервис на Render: {s.get('name')} ({s.get('id')}), {s.get('suspended')}: {names(own)}",
           file=sys.stderr)
     if best is None or score > best[0]:
         best = (score, s, env)
 _, svc, env = best
+if "TG_SESSION" not in env:
+    print("  !! TG_SESSION (юзербот халяль-проверки) не найден у этого сервиса.", file=sys.stderr)
+    for g in groups:
+        gv = vars_of_group(g)
+        links = ", ".join(link.get("name", "?") for link in g.get("serviceLinks") or []) or "ни с чем"
+        print(f"     группа {g.get('name')} (связана: {links}): "
+              f"{names(gv) if gv is not None else 'нет прав читать'}", file=sys.stderr)
+    if raw_groups is None:
+        print("     группы окружения прочитать не удалось (нет прав у ключа?)", file=sys.stderr)
+    elif not groups:
+        print("     групп окружения в этом аккаунте нет", file=sys.stderr)
 for k in ("PYTHON_VERSION", "PORT", "STATE_FILE"):   # настройки Render / задаются на сервере сами
     env.pop(k, None)
 for k, v in env.items():
