@@ -10,7 +10,9 @@ main() {
   BOT=mexcdump-bot
   UNITS="mexcdump-bot.service mexcdump-update.service mexcdump-update.timer"
   cd "$APP" || return 1
-  g() { sudo -H -u "$U" git -C "$APP" "$@"; }
+  # setpriv, а не sudo: sudo пишет в журнал по три строки PAM на каждый вызов, раз в минуту.
+  as_user() { env HOME="/home/$U" setpriv --reuid="$U" --regid="$U" --init-groups "$@"; }
+  g() { as_user git -C "$APP" "$@"; }
   old=$(g rev-parse HEAD)
   g fetch -q origin main || { echo "git fetch не удался"; return 0; }
   new=$(g rev-parse origin/main)
@@ -19,7 +21,7 @@ main() {
     files=$(g diff --name-only "$old" "$new")
     g reset -q --hard origin/main
     if echo "$files" | grep -qx 'requirements.txt'; then
-      sudo -H -u "$U" "$APP/venv/bin/pip" install -q -r "$APP/requirements.txt" || echo "pip install не удался"
+      as_user "$APP/venv/bin/pip" install -q -r "$APP/requirements.txt" || echo "pip install не удался"
     fi
     if echo "$files" | grep -q '^deploy/mexcdump-'; then
       for u in $UNITS; do install -m 644 "$APP/deploy/$u" /etc/systemd/system/; done

@@ -2,6 +2,7 @@
 # Установка бота Mexc_dump (mexcdump) на VPS рядом с htx-mexc. Запуск на сервере:
 #   curl -fsSL https://raw.githubusercontent.com/ngimrngimr23-ctrl/Mexc_dump/main/deploy/setup_vps.sh -o setup_mexcdump.sh && sudo bash setup_mexcdump.sh
 # Если в аккаунте Render несколько сервисов этого бота — можно указать нужный: sudo bash setup_mexcdump.sh <имя или id>
+# Ключи бота разбросаны по двум аккаунтам Render — докачать из второго: sudo bash setup_mexcdump.sh --merge [<имя>]
 #
 # Что делает: кладёт код в /opt/mexcdump (свой пользователь mexcdump, свой venv), забирает ключи бота из
 # Render API (ключ Render вводится здесь, в чат его слать не надо), ставит автообновление с GitHub раз в минуту.
@@ -23,6 +24,9 @@ ENV_TMP=/root/.$NAME-env.tmp
 SELF_COPY=/usr/local/lib/$NAME-setup.sh
 
 [ "$(id -u)" = 0 ] || { echo "Запусти через sudo: sudo bash $0"; exit 1; }
+
+# setpriv, а не sudo: sudo пишет в журнал по три строки PAM на каждый вызов.
+as_user() { env HOME="/home/$U" setpriv --reuid="$U" --regid="$U" --init-groups "$@"; }
 
 # ---------------------------------------------------------------- ключи из Render
 fetch_render_env() {
@@ -125,6 +129,57 @@ stage1() {
   follow "$start"
 }
 
+# ---------------------------------------------------------------- докачать ключи из другого аккаунта Render
+merge_env() {
+  [ -s "$APP/.env" ] || { echo "Ключей ещё нет — сначала обычная установка: sudo bash $0"; exit 1; }
+  echo "== Добавляю ключи из другого аккаунта Render в $APP/.env"
+  printf "Вставь Render API key второго аккаунта (символы не отображаются) и нажми Enter: "
+  read -rs RKEY < /dev/tty; echo
+  [ -n "$RKEY" ] || { echo "Пустой ключ — выхожу"; exit 1; }
+  local tmp=/root/.$NAME-merge.tmp
+  ( umask 077; : > "$tmp" )
+  if ! fetch_render_env "$RKEY" "${1:-}" > "$tmp"; then
+    unset RKEY; rm -f "$tmp"; exit 1
+  fi
+  unset RKEY
+  # Значения из этого аккаунта главнее: там живая копия бота. PORT остаётся серверный.
+  python3 - "$APP/.env" "$tmp" <<'PY'
+import os, sys
+cur_path, new_path = sys.argv[1], sys.argv[2]
+
+def read(path):
+    out = {}
+    for line in open(path, encoding="utf-8"):
+        line = line.rstrip("\n")
+        if "=" in line and not line.startswith("#"):
+            out[line.split("=", 1)[0]] = line
+    return out
+
+cur, new = read(cur_path), read(new_path)
+added = sorted(k for k in new if k not in cur)
+updated = sorted(k for k in new if k in cur and k != "PORT" and new[k] != cur[k])
+for k, line in new.items():
+    if k != "PORT":
+        cur[k] = line
+tmp = cur_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(cur.values()) + "\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, cur_path)
+print("  добавлены: " + (", ".join(added) or "ничего"))
+print("  обновлены: " + (", ".join(updated) or "ничего"))
+PY
+  rm -f "$tmp"
+  chown "$U:$U" "$APP/.env"; chmod 600 "$APP/.env"
+  echo "  теперь переменные: $(cut -d= -f1 "$APP/.env" | sort | tr '\n' ' ')"
+  if systemctl is-active -q "$NAME-bot"; then
+    systemctl restart "$NAME-bot" && echo "  бот перезапущен с новыми ключами"
+  else
+    echo "  бот пока не запущен (deploy/vps_enabled = $(tr -d ' \r\n' < "$APP/deploy/vps_enabled"))"
+  fi
+  echo "== ГОТОВО. Пришли Claude строки «добавлены / обновлены / теперь переменные» (секретов в них нет)."
+}
+
 # ---------------------------------------------------------------- этап 2: установка (фоном, без вопросов)
 port_busy() { ss -ltnH "( sport = :$1 )" 2>/dev/null | grep -q .; }
 check() {
@@ -144,21 +199,21 @@ stage2() {
   id "$U" >/dev/null 2>&1 || useradd --system --create-home --home-dir "/home/$U" --shell /usr/sbin/nologin "$U"
   if [ -d "$APP/.git" ]; then
     chown -R "$U:$U" "$APP"
-    sudo -H -u "$U" git -C "$APP" fetch -q origin main
-    sudo -H -u "$U" git -C "$APP" reset -q --hard origin/main
+    as_user git -C "$APP" fetch -q origin main
+    as_user git -C "$APP" reset -q --hard origin/main
   else
     if [ -d "$APP" ] && [ -n "$(ls -A "$APP")" ]; then
       echo "!! $APP уже есть и это не клон репозитория — не трогаю, напиши Claude"; exit 1
     fi
     install -d -o "$U" -g "$U" "$APP"
-    sudo -H -u "$U" git clone -q "$REPO" "$APP"
+    as_user git clone -q "$REPO" "$APP"
   fi
-  echo "  код: $(sudo -H -u "$U" git -C "$APP" log -1 --format='%h %s')"
+  echo "  код: $(as_user git -C "$APP" log -1 --format='%h %s')"
 
   echo "== 3/6 Python-окружение"
-  [ -x "$APP/venv/bin/python" ] || sudo -H -u "$U" python3 -m venv "$APP/venv"
-  sudo -H -u "$U" "$APP/venv/bin/pip" install -q --upgrade pip setuptools wheel < /dev/null
-  sudo -H -u "$U" "$APP/venv/bin/pip" install -q -r "$APP/requirements.txt" < /dev/null
+  [ -x "$APP/venv/bin/python" ] || as_user python3 -m venv "$APP/venv"
+  as_user "$APP/venv/bin/pip" install -q --upgrade pip setuptools wheel < /dev/null
+  as_user "$APP/venv/bin/pip" install -q -r "$APP/requirements.txt" < /dev/null
   echo "  $("$APP/venv/bin/python" --version), зависимости стоят"
 
   echo "== 4/6 Ключи бота"
@@ -206,8 +261,8 @@ stage2() {
   echo "Пришли Claude строки выше (секретов в них нет): список переменных и проверки доступа."
 }
 
-if [ "${1:-}" = "--stage2" ]; then
-  stage2
-else
-  stage1 "${1:-}"
-fi
+case "${1:-}" in
+  --stage2) stage2 ;;
+  --merge) merge_env "${2:-}" ;;
+  *) stage1 "${1:-}" ;;
+esac
