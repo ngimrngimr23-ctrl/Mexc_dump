@@ -3,6 +3,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/ngimrngimr23-ctrl/Mexc_dump/main/deploy/setup_vps.sh -o setup_mexcdump.sh && sudo bash setup_mexcdump.sh
 # Если в аккаунте Render несколько сервисов этого бота — можно указать нужный: sudo bash setup_mexcdump.sh <имя или id>
 # Ключи бота разбросаны по двум аккаунтам Render — докачать из второго: sudo bash setup_mexcdump.sh --merge [<имя>]
+# Заменить токен бота (после /revoke в @BotFather):                     sudo bash setup_mexcdump.sh --token
 #
 # Что делает: кладёт код в /opt/mexcdump (свой пользователь mexcdump, свой venv), забирает ключи бота из
 # Render API (ключ Render вводится здесь, в чат его слать не надо), ставит автообновление с GitHub раз в минуту.
@@ -220,6 +221,46 @@ PY
   echo "== ГОТОВО. Пришли Claude строки «добавлены / обновлены / теперь переменные» (секретов в них нет)."
 }
 
+# ---------------------------------------------------------------- замена токена бота
+set_token() {
+  [ -s "$APP/.env" ] || { echo "Ключей ещё нет — сначала обычная установка: sudo bash $0"; exit 1; }
+  printf "Вставь НОВЫЙ токен бота от @BotFather (символы не отображаются) и нажми Enter: "
+  read -rs TOKEN < /dev/tty; echo
+  TOKEN=$(printf '%s' "$TOKEN" | tr -d ' \r\n')
+  [ -n "$TOKEN" ] || { echo "Пустой токен — выхожу"; exit 1; }
+  # Проверяем у Telegram, что токен рабочий, — до того как трогать .env.
+  if ! NEW_TOKEN="$TOKEN" python3 - <<'PY'
+import json, os, sys, urllib.request
+t = os.environ["NEW_TOKEN"]
+try:
+    with urllib.request.urlopen(f"https://api.telegram.org/bot{t}/getMe", timeout=20) as r:
+        me = json.load(r)["result"]
+    print(f"  токен рабочий: @{me['username']} (id {me['id']})")
+except Exception as e:
+    code = getattr(e, "code", "")
+    sys.exit(f"!! Telegram не принял токен ({code or type(e).__name__}) — .env не менял")
+PY
+  then unset TOKEN; exit 1; fi
+  NEW_TOKEN="$TOKEN" python3 - "$APP/.env" <<'PY'
+import os, sys
+path, tok = sys.argv[1], os.environ["NEW_TOKEN"]
+lines = [l for l in open(path, encoding="utf-8").read().splitlines() if not l.startswith("BOT_TOKEN=")]
+lines.append('BOT_TOKEN="%s"' % tok.replace("\\", "\\\\").replace('"', '\\"'))
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+  unset TOKEN
+  chown "$U:$U" "$APP/.env"; chmod 600 "$APP/.env"
+  echo "  новый токен записан в $APP/.env"
+  if systemctl is-active -q "$NAME-bot" || [ "$(tr -d ' \r\n' < "$APP/deploy/vps_enabled")" = "on" ]; then
+    systemctl restart "$NAME-bot" && echo "  бот перезапущен с новым токеном"
+  fi
+  echo "== ГОТОВО. Напиши Claude «токен заменён»."
+}
+
 # ---------------------------------------------------------------- этап 2: установка (фоном, без вопросов)
 port_busy() { ss -ltnH "( sport = :$1 )" 2>/dev/null | grep -q .; }
 check() {
@@ -304,5 +345,6 @@ stage2() {
 case "${1:-}" in
   --stage2) stage2 ;;
   --merge) merge_env "${2:-}" ;;
+  --token) set_token ;;
   *) stage1 "${1:-}" ;;
 esac
