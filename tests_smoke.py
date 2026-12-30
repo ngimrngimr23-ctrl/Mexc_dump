@@ -463,7 +463,8 @@ async def test_incoming_diagnostics():
 # ------------------------------------------------- кнопка «в ЧС» под сигналом
 def bl_cb(markup):
     """callback_data кнопки ЧС, где бы она ни стояла."""
-    return [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data][0]
+    return [b.callback_data for row in markup.inline_keyboard for b in row
+            if (b.callback_data or "").startswith("bl:")][0]
 
 
 def check_urls(markup):
@@ -1041,6 +1042,45 @@ async def test_alert_with_chart():
     finally:
         main.chart.fetch_candles = no_candles
         main.settings["chart"] = "5m"
+
+
+@check
+async def test_chart_button():
+    reset()
+    datas = [b.callback_data for row in main.alert_keyboard("TICS").inline_keyboard for b in row]
+    assert "ch:new:TICS" in datas and "ch:new:TICS" in str(main.alert_keyboard("TICS", True))
+    longest = main.chart_keyboard("A" * 20, "5m").inline_keyboard[0]
+    assert all(len(b.callback_data.encode()) <= 64 for b in longest)
+
+    asked, sent, edited = [], [], []
+    async def candles(symbol, interval):
+        asked.append((symbol, interval)); return candles_like(1.0)
+    async def send_photo(chat, photo, caption=None, reply_markup=None, **k): sent.append((chat, reply_markup))
+    class M:
+        chat = types.SimpleNamespace(id=111)
+        async def edit_media(self, media, reply_markup=None): edited.append(reply_markup)
+    class CB:
+        message = M()
+        def __init__(self, data): self.data, self.toast = data, None
+        async def answer(self, text=None, show_alert=False): self.toast = text
+    main.chart.fetch_candles, main.bot.send_photo = candles, send_photo
+    main.settings["chart"] = "5m"
+    try:
+        # кнопка под сигналом — новое сообщение; сам сигнал с его кнопками не трогаем
+        await main.on_chart_button(CB("ch:new:TICS"))
+        assert asked == [("TICSUSDT", "5m")] and sent[0][0] == 111 and not edited
+        # переключение свечи — та же картинка меняется, настройка сигналов нет
+        await main.on_chart_button(CB("ch:60m:TICS"))
+        assert asked[-1] == ("TICSUSDT", "60m") and len(sent) == 1 and len(edited) == 1
+        assert "• 60m •" in str(edited[0]) and main.settings["chart"] == "5m"
+        for junk in ("ch:new:", "ch:7m:TICS", "ch:new:ti cs", "ch:x"):
+            await main.on_chart_button(CB(junk))
+        assert len(asked) == 2, "мусорная кнопка дошла до биржи"
+        main.chart.fetch_candles = no_candles
+        cb = CB("ch:new:TICS"); await main.on_chart_button(cb)
+        assert "не получился" in cb.toast
+    finally:
+        main.chart.fetch_candles = no_candles
 
 
 async def main_run():

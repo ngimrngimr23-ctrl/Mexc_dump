@@ -40,7 +40,7 @@ if not BOT_TOKEN:
 # Версия кода. Видна в /start, /s и в логе при старте — чтобы сразу отвечать
 # на вопрос «какой код реально крутится на этом сервисе».
 # Поднимать вручную при заметных правках.
-CODE_VERSION = "2026-12-30 chart-tf"
+CODE_VERSION = "2026-12-30 chart-button"
 
 # Render сам подставляет эти переменные в окружение сервиса.
 
@@ -298,6 +298,7 @@ def alert_keyboard(base, in_blacklist=False):
               for label, bot_name in CHECK_BOTS if bot_name]
     if checks:
         rows.append(checks)
+    rows.append([InlineKeyboardButton(text="📈 Chart", callback_data="ch:new:%s" % base)])
     if in_blacklist:
         rows.append([InlineKeyboardButton(text="✅ %s в ЧС · ↩️ вернуть" % base,
                                           callback_data="bl:del:%s" % base)])
@@ -311,6 +312,14 @@ def halal_mode():
     if not settings["halal_check"]:
         return "выкл"
     return "ТОЛЬКО ХАЛЯЛЬ" if settings["halal_only"] else "ВКЛ (блок харам)"
+
+
+def chart_keyboard(base, current):
+    """Переключатель размера свечи под графиком: 'ch:15m:TICS'."""
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="• %s •" % tf if tf == current else tf,
+                             callback_data="ch:%s:%s" % (tf, base))
+        for tf in chart.INTERVALS]])
 
 
 def note_manual_unblacklist(base):
@@ -394,6 +403,31 @@ async def on_blacklist_button(cb: types.CallbackQuery):
         # Например, сообщение слишком старое — ЧС всё равно уже изменён.
         log("не смог обновить кнопку под сигналом %s: %r" % (base, e), "WARN")
     await cb.answer(note)
+
+
+@dp.callback_query(F.data.startswith("ch:"))
+async def on_chart_button(cb: types.CallbackQuery):
+    """'ch:new:TICS' — прислать свежий график, 'ch:15m:TICS' — сменить свечу на этом же."""
+    parts = (cb.data or "").split(":")
+    if len(parts) != 3 or not TICKER_RE.match(parts[2]) or parts[1] not in ("new",) + chart.INTERVALS:
+        return await cb.answer("Непонятная кнопка", show_alert=True)
+    action, base = parts[1], parts[2]
+    interval = chart_interval() if action == "new" else action
+    png = await make_chart(base + "USDT", interval=interval)
+    if not png:
+        return await cb.answer("График не получился, попробуй ещё раз", show_alert=True)
+    photo = types.BufferedInputFile(png, base + ".png")
+    keyboard = chart_keyboard(base, interval)
+    try:
+        if action == "new":
+            await bot.send_photo(cb.message.chat.id, photo, caption=base, reply_markup=keyboard)
+        else:
+            await cb.message.edit_media(types.InputMediaPhoto(media=photo, caption=base),
+                                        reply_markup=keyboard)
+    except Exception as e:
+        log("кнопка графика %s %s: %r" % (base, action, e), "WARN")
+        return await cb.answer("Telegram не принял картинку, попробуй ещё раз", show_alert=True)
+    await cb.answer()
 
 
 @dp.message(Command("start"))
@@ -945,11 +979,12 @@ async def chart_cmd(message: types.Message, command: CommandObject):
                 return await message.answer(
                     "❌ Примеры: /chart 15m, /chart BTC, /chart BTC 15m\n"
                     "Свечи: " + ", ".join(chart.INTERVALS))
-            png = await make_chart(base + "USDT", interval=tf or None)
+            tf = tf or chart_interval()
+            png = await make_chart(base + "USDT", interval=tf)
             if not png:
                 return await message.answer(f"⚠️ Нет графика для {base} — проверь тикер (подробности в логе)")
             return await message.answer_photo(types.BufferedInputFile(png, base + ".png"),
-                                              caption=base)
+                                              caption=base, reply_markup=chart_keyboard(base, tf))
     now_tf = settings["chart"]
     await message.answer(
         f"🖼 <b>График к сигналу</b>: {'выкл' if now_tf == 'off' else 'свечи ' + now_tf}\n\n"
@@ -1315,9 +1350,14 @@ async def refresh_exchange_info(force=False):
             % (len(guessed), ", ".join(shown), tail), "CHECK")
 
 
+def chart_interval():
+    """Размер свечи из настроек; при выключенных картинках — 5m для ручных запросов."""
+    return settings["chart"] if settings["chart"] != "off" else "5m"
+
+
 async def make_chart(pair, peak=None, price=None, interval=None):
     """PNG с графиком или None. Никогда не бросает: из-за картинки сигнал теряться не должен."""
-    interval = interval or (settings["chart"] if settings["chart"] != "off" else "5m")
+    interval = interval or chart_interval()
     try:
         candles = await chart.fetch_candles(pair, interval)
         # Рисование — в отдельном потоке, чтобы не задерживать команды и сканирование.
