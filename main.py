@@ -16,6 +16,7 @@ import os
 import subprocess
 
 import html
+import chart
 import coingecko
 import halal
 import storage
@@ -39,7 +40,7 @@ if not BOT_TOKEN:
 # Версия кода. Видна в /start, /s и в логе при старте — чтобы сразу отвечать
 # на вопрос «какой код реально крутится на этом сервисе».
 # Поднимать вручную при заметных правках.
-CODE_VERSION = "2026-12-20 log-audit"
+CODE_VERSION = "2026-12-30 chart"
 
 # Render сам подставляет эти переменные в окружение сервиса.
 
@@ -83,6 +84,7 @@ settings = {
     "info_refresh_min": 60,  # Как часто обновлять exchangeInfo (мин)
     "use_coingecko": True,   # Брать мемкоины ещё и из категории meme-token
     "halal_check": True,     # Проверять монету в халяль-боте перед сигналом (если юзербот настроен)
+    "chart": "5m",           # Свечи на картинке к сигналу: 1m/5m/15m/... или off
     "halal_only": False,     # Пропускать только подтверждённые халяль, неизвестные тоже отсеивать
     "cg_refresh_hours": 24   # Как часто обновлять список CoinGecko
 }
@@ -209,6 +211,10 @@ async def load_state():
                 settings[field] = int(val)
             elif kind == "text":
                 settings[field] = str(val) if val else None
+            elif kind == "chart":
+                if val not in chart.INTERVALS and val != "off":
+                    raise ValueError(val)
+                settings[field] = val
             else:
                 settings[field] = float(val)
             restored += 1
@@ -431,6 +437,7 @@ async def start_cmd(message: types.Message):
         "/cg on|off|refresh — второй источник мемов (CoinGecko)\n"
         "/halal on|off|MBL — автопроверка халяльности перед сигналом\n"
         "/halal only — только халяль (неизвестные тоже отсеять), /halal all — обычный\n"
+        "/chart 5m|15m|60m|off — график к сигналу, /chart BTC — показать сейчас\n"
         "/why DOGE — почему монета проходит/не проходит\n"
         "/channel @имя_канала — куда дублировать сигналы (пусто = выкл)\n"
         "/set p=5 t=5 — менять несколько настроек разом\n"
@@ -625,9 +632,11 @@ SET_SPEC = (
     ("cg",      "use_coingecko",  "bool"),
     ("halal",   "halal_check",    "bool"),
     ("halalonly", "halal_only",   "bool"),
+    ("chart",   "chart",          "chart"),
     ("channel", "channel_id",     "text"),
 )
 SET_BY_KEY = {k: (field, kind) for k, field, kind in SET_SPEC}
+CHART_ALIASES = {"on": "5m", "вкл": "5m", "выкл": "off", "0": "off", "1h": "60m"}
 
 
 def _num(val):
@@ -642,6 +651,8 @@ def config_line():
         val = settings[field]
         if kind == "bool":
             parts.append("%s=%s" % (key, "on" if val else "off"))
+        elif kind == "chart":
+            parts.append("%s=%s" % (key, val))
         elif kind == "text":
             if val:
                 parts.append("%s=%s" % (key, val))
@@ -676,6 +687,13 @@ def apply_setting(key, raw):
             return "%s=выкл" % key, None
         settings[field] = norm_channel(raw)
         return "%s=%s" % (key, settings[field]), None
+
+    if kind == "chart":
+        val = CHART_ALIASES.get(raw.lower(), raw.lower())
+        if val not in chart.INTERVALS and val != "off":
+            return None, "%s: нужно %s или off, а не «%s»" % (key, "/".join(chart.INTERVALS), raw)
+        settings[field] = val
+        return "%s=%s" % (key, val), None
 
     try:
         val = float(raw.replace(",", "."))
@@ -906,6 +924,31 @@ async def halal_cmd(message: types.Message, command: CommandObject):
         "/halal on | /halal off — включить/выключить проверку\n"
         "/halal MBL — проверить монету прямо сейчас",
         parse_mode="HTML")
+
+
+@dp.message(Command("chart"))
+async def chart_cmd(message: types.Message, command: CommandObject):
+    arg = (command.args or "").strip()
+    if arg:
+        done, _ = apply_setting("chart", arg)
+        if done:
+            save_state()
+        else:
+            # не интервал — значит монета: показать её график прямо сейчас
+            base = norm_base(arg)
+            if not TICKER_RE.match(base):
+                return await message.answer("❌ Пример: /chart 15m или /chart BTC")
+            png = await make_chart(base + "USDT")
+            if not png:
+                return await message.answer(f"⚠️ Нет графика для {base} — проверь тикер (подробности в логе)")
+            return await message.answer_photo(types.BufferedInputFile(png, base + ".png"),
+                                              caption=base)
+    now_tf = settings["chart"]
+    await message.answer(
+        f"🖼 <b>График к сигналу</b>: {'выкл' if now_tf == 'off' else 'свечи ' + now_tf}\n\n"
+        f"/chart {' | '.join(chart.INTERVALS)} — размер свечи\n"
+        "/chart off — без картинки\n"
+        "/chart BTC — показать график монеты сейчас", parse_mode="HTML")
 
 
 @dp.message(Command("plates"))
@@ -1264,6 +1307,32 @@ async def refresh_exchange_info(force=False):
             % (len(guessed), ", ".join(shown), tail), "CHECK")
 
 
+async def make_chart(pair, peak=None, price=None):
+    """PNG с графиком или None. Никогда не бросает: из-за картинки сигнал теряться не должен."""
+    interval = settings["chart"] if settings["chart"] != "off" else "5m"
+    try:
+        candles = await chart.fetch_candles(pair, interval)
+        # Рисование — в отдельном потоке, чтобы не задерживать команды и сканирование.
+        return await asyncio.to_thread(chart.render, pair, interval, candles, peak, price)
+    except Exception as e:
+        log("график %s не получился: %r" % (pair, e), "WARN")
+        return None
+
+
+async def send_alert(chat, text, photo=None, keyboard=None):
+    """Сигнал одним сообщением: картинка с подписью, а если с ней не вышло — просто текст.
+    Возвращает file_id картинки, чтобы не загружать её второй раз для канала."""
+    if photo:
+        try:
+            sent = await bot.send_photo(chat, photo, caption=text, parse_mode="HTML",
+                                        reply_markup=keyboard)
+            return sent.photo[-1].file_id if sent and sent.photo else None
+        except Exception as e:
+            log("картинка в %s не ушла: %r — шлю текстом" % (chat, e), "WARN")
+    await bot.send_message(chat, text, parse_mode="HTML", reply_markup=keyboard)
+    return None
+
+
 async def process_candidates(candidates, stats, now):
     """Догружает 7/30-дневную историю параллельно, фильтрует и рассылает сигналы."""
     if not candidates:
@@ -1292,9 +1361,7 @@ async def process_candidates(candidates, stats, now):
             ch_3, ch_7, ch_30 = res
 
         if settings["day3_min_drop"] != 0 and ch_3 > settings["day3_min_drop"]:
-
             stats["отсев_3д"] += 1
-
             continue  # Упала недостаточно за 3 дня
         if settings["day3_drop"] > 0 and ch_3 < -settings["day3_drop"]:
             stats["отсев_3д"] += 1
@@ -1385,15 +1452,18 @@ async def process_candidates(candidates, stats, now):
         stats["сигналы"] += 1
         log("СИГНАЛ %s: окно -%.2f%%, час -%.2f%%, 24ч %.2f%%, объём %d$"
             % (base_coin, drop, hour_drop, ch_24, int(vol)), "ALERT")
+        png = await make_chart(pair, max_p, price) if settings["chart"] != "off" else None
+        photo = types.BufferedInputFile(png, base_coin + ".png") if png else None
         try:
-            await bot.send_message(settings["chat_id"], alert_text, parse_mode="HTML",
-                                   reply_markup=alert_keyboard(base_coin))
+            file_id = await send_alert(settings["chat_id"], alert_text, photo,
+                                       alert_keyboard(base_coin))
+            photo = file_id or photo
         except Exception as e:
             log("не отправилось админу: %r" % e, "ERR")
 
         if settings["channel_id"]:
             try:
-                await bot.send_message(settings["channel_id"], alert_text, parse_mode="HTML")
+                await send_alert(settings["channel_id"], alert_text, photo)
             except Exception as e:
                 log("не отправилось в канал %s: %r" % (settings["channel_id"], e), "ERR")
 

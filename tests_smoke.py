@@ -83,6 +83,10 @@ async def fake_send(chat, text, **k): SENT.append(text)
 main.bot.send_message = fake_send
 
 
+async def no_candles(symbol, interval): raise RuntimeError("в тестах сети нет")
+main.chart.fetch_candles = no_candles     # по умолчанию сигналы в тестах идут текстом
+
+
 def cand(pair="XUSDT", ch24=-5.0):
     return {"pair": pair, "price": 70.0, "max_p": 100.0, "drop": 30.0,
             "hour_drop": 30.0, "ch_24": ch24, "vol": 5e6, "is_repeat": False,
@@ -947,6 +951,90 @@ async def test_new_plate_names():
     assert classify("MEMEX", None, ["Stock Meme Tokens"], None, cg)[0] is True
     # мем-зона по новому названию распознаётся
     assert classify("ANY", None, ["MEME"], None, set())[1] == "plate:MEME"
+
+# ------------------------------------------------- график к сигналу
+def candles_like(base, n=96):
+    return [(1767000000 + i * 300, base, base * 1.02, base * 0.97,
+             base * (0.98 if i % 2 else 1.01), 10.0 * i) for i in range(n)]
+
+
+@check
+async def test_chart_render():
+    from PIL import Image
+    import io
+    # копеечные и дорогие монеты, короткая история, плоская цена, нулевой объём
+    flat = [(1767000000 + i * 60, 5.0, 5.0, 5.0, 5.0, 0.0) for i in range(10)]
+    for candles, peak, price in ((candles_like(1.3e-05), 1.4e-05, 1.1e-05),
+                                 (candles_like(95000.0), 99000.0, 91000.0),
+                                 (candles_like(0.5, 2), None, None), (flat, None, 5.0)):
+        for tf in ("5m", "1d"):
+            png = main.chart.render("TICSUSDT", tf, candles, peak, price)
+            assert Image.open(io.BytesIO(png)).size == (main.chart.W, main.chart.H)
+    try:
+        main.chart.render("NEWUSDT", "5m", candles_like(1.0, 1))
+        assert False, "по одной свече графика быть не должно"
+    except ValueError:
+        pass
+
+
+@check
+async def test_alert_with_chart():
+    reset()
+    main.settings["chart"] = "5m"
+    main.settings["chat_id"], main.settings["channel_id"] = 111, "@chan"
+    async def zero(sym, cur): return 0.0, 0.0, 0.0
+    main.get_long_term_changes = zero
+    asked, photos = [], []
+    async def candles(symbol, interval):
+        asked.append((symbol, interval)); return candles_like(100.0)
+    async def send_photo(chat, photo, caption=None, reply_markup=None, **k):
+        photos.append((chat, photo, caption, reply_markup))
+        return types.SimpleNamespace(photo=[types.SimpleNamespace(file_id="FILE1")])
+    async def broken_photo(*a, **k): raise RuntimeError("Bad Request")
+    main.chart.fetch_candles = candles
+    main.bot.send_photo = send_photo
+    try:
+        # одно сообщение: картинка + подпись; кнопки только у админа, в канал — тот же файл
+        SENT.clear()
+        await main.process_candidates([cand("TICSUSDT")], Counter(), time.time())
+        assert not SENT and [p[0] for p in photos] == [111, "@chan"], (SENT, photos)
+        assert "ДАМП: <code>TICS</code>" in photos[0][2] and len(photos[0][2]) < 1024
+        assert photos[0][3] is not None and photos[1][3] is None, "кнопки попали в канал"
+        assert photos[1][1] == "FILE1" and asked == [("TICSUSDT", "5m")]
+
+        # картинка не ушла или свечей нет — сигнал всё равно приходит текстом
+        main.bot.send_photo = broken_photo
+        main.daily_memory.clear(); SENT.clear()
+        await main.process_candidates([cand("TICSUSDT")], Counter(), time.time())
+        assert len(SENT) == 2, SENT
+        main.chart.fetch_candles = no_candles
+        main.daily_memory.clear(); SENT.clear()
+        await main.process_candidates([cand("TICSUSDT")], Counter(), time.time())
+        assert len(SENT) == 2, SENT
+
+        # /chart: интервал, выключение, монета; настройка переживает перезапуск
+        main.chart.fetch_candles = candles
+        class Msg:
+            async def answer(self, text, **k): self.t = text
+            async def answer_photo(self, photo, **k): self.p = photo
+        class Cmd:
+            def __init__(self, a): self.args = a
+        await main.chart_cmd(Msg(), Cmd("1h"))
+        assert main.settings["chart"] == "60m" and "chart=60m" in main.config_line()
+        m = Msg(); await main.chart_cmd(m, Cmd("btc"))
+        assert m.p and asked[-1] == ("BTCUSDT", "60m") and main.settings["chart"] == "60m"
+        await main.chart_cmd(Msg(), Cmd("off"))
+        main.settings["chart"] = "5m"
+        await main.load_state()
+        assert main.settings["chart"] == "off"
+        asked.clear(); main.daily_memory.clear(); SENT.clear()
+        await main.process_candidates([cand("TICSUSDT")], Counter(), time.time())
+        assert len(SENT) == 2 and not asked, "при /chart off свечи запрашивать не нужно"
+        assert main.apply_setting("chart", "7m")[1]
+    finally:
+        main.chart.fetch_candles = no_candles
+        main.settings["chart"] = "5m"
+
 
 async def main_run():
     failed = []
