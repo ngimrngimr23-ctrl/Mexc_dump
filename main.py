@@ -40,7 +40,7 @@ if not BOT_TOKEN:
 # Версия кода. Видна в /start, /s и в логе при старте — чтобы сразу отвечать
 # на вопрос «какой код реально крутится на этом сервисе».
 # Поднимать вручную при заметных правках.
-CODE_VERSION = "2026-12-30 chart"
+CODE_VERSION = "2026-12-30 chart-tf"
 
 # Render сам подставляет эти переменные в окружение сервиса.
 
@@ -437,7 +437,7 @@ async def start_cmd(message: types.Message):
         "/cg on|off|refresh — второй источник мемов (CoinGecko)\n"
         "/halal on|off|MBL — автопроверка халяльности перед сигналом\n"
         "/halal only — только халяль (неизвестные тоже отсеять), /halal all — обычный\n"
-        "/chart 5m|15m|60m|off — график к сигналу, /chart BTC — показать сейчас\n"
+        "/chart 5m|15m|60m|off — график к сигналу, /chart BTC 15m — показать сейчас\n"
         "/why DOGE — почему монета проходит/не проходит\n"
         "/channel @имя_канала — куда дублировать сигналы (пусто = выкл)\n"
         "/set p=5 t=5 — менять несколько настроек разом\n"
@@ -636,7 +636,9 @@ SET_SPEC = (
     ("channel", "channel_id",     "text"),
 )
 SET_BY_KEY = {k: (field, kind) for k, field, kind in SET_SPEC}
-CHART_ALIASES = {"on": "5m", "вкл": "5m", "выкл": "off", "0": "off", "1h": "60m"}
+CHART_ALIASES = {"on": "5m", "вкл": "5m", "выкл": "off", "0": "off", "1h": "60m", "1ч": "60m",
+                 "4ч": "4h", "1д": "1d", "1": "1m", "5": "5m", "15": "15m", "30": "30m", "60": "60m",
+                 "1м": "1m", "5м": "5m", "15м": "15m", "30м": "30m", "60м": "60m"}
 
 
 def _num(val):
@@ -934,11 +936,16 @@ async def chart_cmd(message: types.Message, command: CommandObject):
         if done:
             save_state()
         else:
-            # не интервал — значит монета: показать её график прямо сейчас
-            base = norm_base(arg)
-            if not TICKER_RE.match(base):
-                return await message.answer("❌ Пример: /chart 15m или /chart BTC")
-            png = await make_chart(base + "USDT")
+            # не интервал — значит монета (и, может быть, свеча): /chart BTC 15m.
+            # Настройку сигналов это не меняет.
+            coin, _, tf = arg.partition(" ")
+            base = norm_base(coin)
+            tf = CHART_ALIASES.get(tf.strip().lower(), tf.strip().lower())
+            if not TICKER_RE.match(base) or (tf and tf not in chart.INTERVALS):
+                return await message.answer(
+                    "❌ Примеры: /chart 15m, /chart BTC, /chart BTC 15m\n"
+                    "Свечи: " + ", ".join(chart.INTERVALS))
+            png = await make_chart(base + "USDT", interval=tf or None)
             if not png:
                 return await message.answer(f"⚠️ Нет графика для {base} — проверь тикер (подробности в логе)")
             return await message.answer_photo(types.BufferedInputFile(png, base + ".png"),
@@ -946,7 +953,8 @@ async def chart_cmd(message: types.Message, command: CommandObject):
     now_tf = settings["chart"]
     await message.answer(
         f"🖼 <b>График к сигналу</b>: {'выкл' if now_tf == 'off' else 'свечи ' + now_tf}\n\n"
-        f"/chart {' | '.join(chart.INTERVALS)} — размер свечи\n"
+        f"/chart {' | '.join(chart.INTERVALS)} — размер свечи в сигналах\n"
+        "/chart BTC 15m — график монеты с нужной свечой\n"
         "/chart off — без картинки\n"
         "/chart BTC — показать график монеты сейчас", parse_mode="HTML")
 
@@ -1307,9 +1315,9 @@ async def refresh_exchange_info(force=False):
             % (len(guessed), ", ".join(shown), tail), "CHECK")
 
 
-async def make_chart(pair, peak=None, price=None):
+async def make_chart(pair, peak=None, price=None, interval=None):
     """PNG с графиком или None. Никогда не бросает: из-за картинки сигнал теряться не должен."""
-    interval = settings["chart"] if settings["chart"] != "off" else "5m"
+    interval = interval or (settings["chart"] if settings["chart"] != "off" else "5m")
     try:
         candles = await chart.fetch_candles(pair, interval)
         # Рисование — в отдельном потоке, чтобы не задерживать команды и сканирование.

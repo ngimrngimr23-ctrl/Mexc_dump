@@ -1023,6 +1023,13 @@ async def test_alert_with_chart():
         assert main.settings["chart"] == "60m" and "chart=60m" in main.config_line()
         m = Msg(); await main.chart_cmd(m, Cmd("btc"))
         assert m.p and asked[-1] == ("BTCUSDT", "60m") and main.settings["chart"] == "60m"
+        await main.chart_cmd(Msg(), Cmd("btc 15м"))
+        assert asked[-1] == ("BTCUSDT", "15m") and main.settings["chart"] == "60m", \
+            "свеча для одной монеты не должна менять настройку сигналов"
+        m = Msg(); await main.chart_cmd(m, Cmd("btc 7m"))
+        assert "Примеры" in m.t
+        await main.chart_cmd(Msg(), Cmd("4ч"))
+        assert main.settings["chart"] == "4h"
         await main.chart_cmd(Msg(), Cmd("off"))
         main.settings["chart"] = "5m"
         await main.load_state()
